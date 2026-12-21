@@ -1,4 +1,4 @@
-"""Unit tests for MUSA S5000 acceleration hooks, vocab slicing, and audio selection.
+"""Unit tests for MUSA S5000 acceleration hooks, vocab slicing, and pause events.
 
 All tests run without a GPU, MUSA driver, or model weights.
 """
@@ -11,6 +11,126 @@ import unittest
 from unittest import mock
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
+
+
+class HoldEventTests(unittest.TestCase):
+    def test_controls_resumed_tracks_direct_hold_calls_and_messages(self):
+        from acemusic.lm.stages import Controls
+
+        controls = Controls()
+        self.assertFalse(controls.hold.is_set())
+        self.assertTrue(controls.resumed.is_set())
+
+        controls.apply({"control": "pause"})
+        self.assertTrue(controls.hold.is_set())
+        self.assertFalse(controls.resumed.is_set())
+
+        controls.apply({"control": "resume"})
+        self.assertFalse(controls.hold.is_set())
+        self.assertTrue(controls.resumed.is_set())
+
+        # Direct hold.set()/clear() (used by tests) must keep resumed in sync too.
+        controls.hold.set()
+        self.assertFalse(controls.resumed.is_set())
+        controls.hold.clear()
+        self.assertTrue(controls.resumed.is_set())
+
+    def test_w0_self_pause_respects_repeat_guard_held_tail(self):
+        """Self-pause fires only when RepeatGuard actually releases token #WINDOW_FRAMES."""
+        from pathlib import Path
+        from threading import Lock, Thread
+        from acemusic.backend.pytorch import lm as lm_mod
+        from acemusic.backend.pytorch.lm import AceMusicFlashLoopLM
+        from acemusic.lm.stages import Cancel, RepeatGuard
+
+        class _FakeOutput:
+            def __init__(self, ids, finished):
+                self.token_ids = ids
+                self.finish_reason = "stop" if finished else None
+                self.stop_reason = None
+
+        class _FakeReq:
+            def __init__(self, req_id, ids, finished):
+                self.request_id = req_id
+                self.finished = finished
+                self.num_cached_tokens = 0
+                self.outputs = [_FakeOutput(list(ids), finished)]
+
+        model = object.__new__(AceMusicFlashLoopLM)
+        model.first, model.last, model.text_limit = 100, 200, 50
+        model.context, model.apc, model.split_vocab = 24576, False, False
+        model.musa, model.self_pause_w0, model.fast_abc, model._vocab_slice = True, True, False, False
+        model.holding = Lock()
+        model.rows.pause_w0 = True
+        model.Sampling = dict
+        model.tokenizer = mock.Mock()
+        model.sampling = {
+            "music": {"temperature": 1.0, "top_k": 100, "top_p": 0.95, "penalty": 1.2, "window": 50}
+        }
+        pauses = []
+
+        def fake_hold():
+            pauses.append(True)
+            model.controls.hold.clear()
+
+        model.hold = fake_hold
+
+        # Step 1 produces 4 tokens (101, 102, 103, 104): RepeatGuard holds [104], releases 3 (< 4).
+        # Step 2 produces 2 tokens (105, 106): RepeatGuard releases [104, 105] -> emitted = 5 (>= 4)!
+        batches = [([101, 102, 103, 104], False), ([101, 102, 103, 104, 105, 106], True)]
+        model.outputs = lambda req_id, *_a: (_FakeReq(req_id, ids, fin) for ids, fin in batches)
+
+        emitted_events = []
+        cancel = Cancel(Path("unused"))
+        guard = RepeatGuard(
+            cancel,
+            lambda ev, **kw: emitted_events.append((ev, kw)),
+            limit=16,
+            first=100,
+            last=200,
+            emitted=0,
+        )
+        state = {"stage": "music", "prefix": [1], "ids": [], "music_tokens": []}
+        with (
+            mock.patch.object(lm_mod, "WINDOW_FRAMES", 4),
+            mock.patch("acemusic.lm.contract.stop_token_ids", return_value={99}),
+        ):
+            model.sample(state, seed=1, limit=20, cancel=guard, emit=guard)
+
+        # Step 1 only released 3 tokens (< 4), so self-pause must NOT trigger on step 1;
+        # step 2 is finished=True, so self-pause does not block a finished request.
+        self.assertEqual(pauses, [])
+
+        # Repeat with step 2 NOT finished -> w0_self_paused must fire right before step 2 delta!
+        emitted_events.clear()
+        batches2 = [
+            ([101, 102, 103, 104], False),
+            ([101, 102, 103, 104, 105, 106], False),
+            ([101, 102, 103, 104, 105, 106, 107], True),
+        ]
+        model.outputs = lambda req_id, *_a: (_FakeReq(req_id, ids, fin) for ids, fin in batches2)
+        guard2 = RepeatGuard(
+            cancel,
+            lambda ev, **kw: emitted_events.append((ev, kw)),
+            limit=16,
+            first=100,
+            last=200,
+            emitted=0,
+        )
+        state2 = {"stage": "music", "prefix": [1], "ids": [], "music_tokens": []}
+        with (
+            mock.patch.object(lm_mod, "WINDOW_FRAMES", 4),
+            mock.patch("acemusic.lm.contract.stop_token_ids", return_value={99}),
+        ):
+            model.sample(state2, seed=1, limit=20, cancel=guard2, emit=guard2)
+
+        self.assertEqual(len(pauses), 1)
+        names = [ev for ev, _ in emitted_events]
+        idx = names.index("w0_self_paused")
+        # Right after w0_self_paused comes the delta that crosses WINDOW_FRAMES=4.
+        self.assertEqual(names[idx + 1], "delta")
+        total_after_pause = sum(len(kw["music_tokens"]) for ev, kw in emitted_events[: idx + 2] if ev == "delta")
+        self.assertGreaterEqual(total_after_pause, 4)
 
 
 class MusaPluginTests(unittest.TestCase):

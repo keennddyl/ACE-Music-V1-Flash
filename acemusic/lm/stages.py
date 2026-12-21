@@ -56,6 +56,22 @@ class Cancel:
             self.path.touch()
 
 
+class _HoldEvent(Event):
+    """Event that keeps a paired ``resumed`` event in sync for zero-polling pause waits."""
+
+    def __init__(self, resumed: Event):
+        super().__init__()
+        self._resumed = resumed
+
+    def set(self):
+        self._resumed.clear()
+        super().set()
+
+    def clear(self):
+        super().clear()
+        self._resumed.set()
+
+
 class Controls:
     """Pause, resume and cancel messages from the coordinator, applied as they arrive.
 
@@ -65,7 +81,9 @@ class Controls:
     """
 
     def __init__(self):
-        self.hold = Event()
+        self.resumed = Event()
+        self.resumed.set()
+        self.hold = _HoldEvent(self.resumed)
         self.lock = Lock()
         self.cancels = {}
         self.early = set()
@@ -381,6 +399,7 @@ class LMStages:
 
         def work(index, job):
             self.rows.group = group
+            self.rows.in_group = True
             send = tagged(index)
             try:
                 send("result", **self.run(job, send))
@@ -438,6 +457,9 @@ class LMStages:
         maximum = o.get("max_duration") or contract.MAX_DURATION_SECONDS
         state["music_limit"] = contract.code_generation_budget(o.get("duration") or maximum)
         state["music_id_range"] = [self.first, self.last]
+        self.rows.pause_w0 = bool(
+            o.get("streaming", True) and o.get("music", True) and not getattr(self.rows, "in_group", False)
+        )
         if "abc_cut" in state:
             # Keep original model IDs. An ABC boundary may fall inside a text token.
             cut = state.pop("abc_cut")
@@ -767,7 +789,13 @@ def serve(load, checkpoint: Path, *, backend: str, apc: bool = False):
     """
     # The plan may hold any script; the parent reads this stream as UTF-8 on every platform.
     utf8_streams()
-    output = sys.stdout
+    if os.name == "posix":
+        # Redirect C fd 1 to stderr so native runtime messages cannot corrupt JSON lines.
+        sys.stdout.flush()
+        output = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
+        os.dup2(2, 1)
+    else:
+        output = sys.stdout
     sys.stdout = sys.stderr
     # The worker's stderr is teed to the terminal and kept in the session's lm.log.
     configure(f"lm/{backend}")

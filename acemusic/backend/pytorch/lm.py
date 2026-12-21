@@ -9,7 +9,7 @@ from functools import partial
 import os
 from pathlib import Path
 from threading import Lock, Thread
-from time import perf_counter, sleep
+from time import perf_counter
 from uuid import uuid4
 
 from ...host.windows_cache import configure_vllm_cache
@@ -65,6 +65,7 @@ from ...lm.loop_config import DraftCheckpoint, loop_depth  # noqa: E402
 from ...lm import contract  # noqa: E402
 from .. import checkpoint_scheme  # noqa: E402
 from ...lm.stages import LMStages, Paused, serve  # noqa: E402
+from ...timeline import WINDOW_FRAMES  # noqa: E402
 from .lm_plugin import AMD_ARCHITECTURE, NATIVE_ARCHITECTURE, enable_plugin  # noqa: E402
 
 # The coordinator holds the decode while it renders a window; never longer than this.
@@ -217,6 +218,7 @@ class AceMusicFlashLoopLM(LMStages):
     concurrent_rows = True
     musa = False
     fast_abc = False
+    self_pause_w0 = False
     _vocab_slice = False
 
     def __init__(
@@ -366,6 +368,7 @@ class AceMusicFlashLoopLM(LMStages):
                     f"{__package__}.musa.lm_processors:SlicedStageWindowPenalty",
                 ]
             self.fast_abc = os.environ.get("ACEMUSIC_MUSA_FAST_ABC", "1") != "0"
+            self.self_pause_w0 = os.environ.get("ACEMUSIC_MUSA_PAUSE_W0", "1") != "0"
             if drafter is not None:
                 stops = contract.stop_token_ids(self.tokenizer)
                 music_end = max(self.last + 1, *(tid + 1 for tid in stops))
@@ -443,8 +446,12 @@ class AceMusicFlashLoopLM(LMStages):
             if self.controls.hold.is_set():
                 self.call(self.engine.pause_generation(mode="keep", clear_cache=False))
                 try:
-                    while self.controls.hold.is_set() and perf_counter() - now < PAUSE_LIMIT_SECONDS:
-                        sleep(0.005)
+                    while self.controls.hold.is_set():
+                        remaining = PAUSE_LIMIT_SECONDS - (perf_counter() - now)
+                        if remaining <= 0:
+                            self.controls.hold.clear()
+                            break
+                        self.controls.resumed.wait(timeout=remaining)
                 finally:
                     self.call(self.engine.resume_generation())
         self.paused_seconds += perf_counter() - now
@@ -489,6 +496,7 @@ class AceMusicFlashLoopLM(LMStages):
         request_id = uuid4().hex
         seen = 0
         first_result = True
+        emitted_music = len(state["music_tokens"])
         text_buf = self.decode(state["ids"]) if (self.fast_abc and stage != "music" and state["ids"]) else ""
         outputs = self.outputs(
             request_id,
@@ -520,7 +528,32 @@ class AceMusicFlashLoopLM(LMStages):
                             ids, music_token_id_offset=self.first, music_token_id_max=self.last
                         )
                         state["music_tokens"].extend(codes)
-                        emit("delta", stage=stage, ids=ids, music_tokens=codes)
+                        if hasattr(cancel, "held"):
+                            stream = [*cancel.held, *ids]
+                            tail = 1
+                            while tail < len(stream) and stream[-1 - tail] == stream[-1]:
+                                tail += 1
+                            released_music = sum(self.first <= t <= self.last for t in stream[:-tail])
+                            guard_ok = tail < getattr(cancel, "limit", float("inf"))
+                        else:
+                            released_music = len(codes)
+                            guard_ok = True
+                        prev_emitted = emitted_music
+                        emitted_music += released_music
+                        do_self_pause = (
+                            self.self_pause_w0
+                            and getattr(self.rows, "pause_w0", False)
+                            and guard_ok
+                            and prev_emitted < WINDOW_FRAMES <= emitted_music
+                            and not request.finished
+                        )
+                        if do_self_pause:
+                            self.controls.hold.set()
+                            emit("w0_self_paused")
+                            emit("delta", stage=stage, ids=ids, music_tokens=codes)
+                            self.hold()
+                        else:
+                            emit("delta", stage=stage, ids=ids, music_tokens=codes)
                     elif self.fast_abc:
                         piece = self.decode(ids)
                         if "\ufffd" in piece or (text_buf and "\ufffd" in text_buf[-2:]):
